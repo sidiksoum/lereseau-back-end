@@ -127,5 +127,7 @@ class NotificationService:
                             print(f"Error deleting expired subscription: {e}")
                 
                 asyncio.create_task(run_push())
+        else:
+            print(f"[WEBPUSH] Aucune souscription push active trouvee en base pour l'userId {user_id}. Envoi saute.")
 
         return notif
