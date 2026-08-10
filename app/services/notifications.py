@@ -17,11 +17,15 @@ def _send_webpush_sync(endpoint: str, p256dh: str, auth: str, payload_str: str, 
             vapid_private_key=private_key,
             vapid_claims={"sub": "mailto:noreply@lereseau.com"}
         )
+        print(f"[WEBPUSH] Notification envoyée avec succès à l'endpoint : {endpoint[:50]}...")
         return True, None
     except WebPushException as ex:
         status_code = ex.response.status_code if ex.response is not None else None
+        response_text = ex.response.text if ex.response is not None else ""
+        print(f"[WEBPUSH ERROR] Échec de l'envoi (WebPushException) pour l'endpoint {endpoint[:50]}... Status: {status_code}, Réponse: {response_text}")
         return False, status_code
     except Exception as ex:
+        print(f"[WEBPUSH ERROR] Erreur inattendue pour l'endpoint {endpoint[:50]}... Exception: {ex}")
         return False, None
 
 class NotificationService:
@@ -31,7 +35,7 @@ class NotificationService:
         user_id: str,
         type: NotificationTypeEnum,
         message: str,
-        data: dict = None
+        data: dict | None = None
     ) -> Notification:
         """
         Crée une notification en base de données et la pousse sur le websocket.
@@ -88,19 +92,26 @@ class NotificationService:
                 elif data.get("topicId"):
                     target_url = "/forum"
                     
+            # Compter les notifications non lues de l'utilisateur destinataire
+            unread_count = db.query(Notification).filter(
+                Notification.userId == user_id,
+                Notification.isRead == False
+            ).count()
+
             payload_str = json.dumps({
                 "title": "LeRéseau",
                 "body": message,
-                "url": target_url
+                "url": target_url,
+                "unreadCount": unread_count
             })
             
             for sub in subs:
                 async def run_push(s=sub):
                     success, status_code = await asyncio.to_thread(
                         _send_webpush_sync,
-                        s.endpoint,
-                        s.p256dh,
-                        s.auth,
+                        str(s.endpoint),
+                        str(s.p256dh),
+                        str(s.auth),
                         payload_str,
                         settings.VAPID_PRIVATE_KEY
                     )

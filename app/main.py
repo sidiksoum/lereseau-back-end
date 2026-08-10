@@ -21,7 +21,7 @@ async def lifespan(app: FastAPI):
     from app.db.base import Base
     from app.db.session import engine
     try:
-        Base.metadata.create_all(bind=engine)
+        Base.metadata.create_all(bind=engine)  # type: ignore
         print("[DATABASE] Tables synchronisées avec succès.")
     except Exception as e:
         print(f"[DATABASE] Erreur de synchronisation des tables: {e}")
