@@ -5,6 +5,10 @@ from app.sockets.server import sio
 def _send_webpush_sync(endpoint: str, p256dh: str, auth: str, payload_str: str, private_key: str):
     from pywebpush import webpush, WebPushException
     try:
+        # Charger la clé privée PEM et l'instancier avec Vapid.from_pem pour éviter le bug de string de pywebpush
+        from py_vapid import Vapid
+        formatted_key = private_key.strip('"').strip("'").replace("\\n", "\n")
+        vapid_instance = Vapid.from_pem(formatted_key.encode("utf-8"))
         webpush(
             subscription_info={
                 "endpoint": endpoint,
@@ -14,7 +18,7 @@ def _send_webpush_sync(endpoint: str, p256dh: str, auth: str, payload_str: str, 
                 }
             },
             data=payload_str,
-            vapid_private_key=private_key,
+            vapid_private_key=vapid_instance,
             vapid_claims={"sub": "mailto:noreply@lereseau.com"}
         )
         print(f"[WEBPUSH] Notification envoyée avec succès à l'endpoint : {endpoint[:50]}...")

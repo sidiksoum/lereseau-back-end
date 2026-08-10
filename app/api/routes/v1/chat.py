@@ -167,7 +167,12 @@ async def send_message(msg_in: MessageCreate, db: Session = Depends(get_db), cur
         data={"conversationId": convo.id, "fromUserId": current_user.id}
     )
     
+    db.refresh(convo)
     d_convo = convo.__dict__.copy()
+    if d_convo.get('unreadCount'):
+        d_convo['myUnreadCount'] = d_convo['unreadCount'].get(current_user.id, 0)
+    else:
+        d_convo['myUnreadCount'] = 0
     other_ids = [p for p in convo.participants if p != current_user.id]
     others = []
     if other_ids:
