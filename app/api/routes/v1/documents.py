@@ -16,6 +16,45 @@ from typing import Optional
 router = APIRouter()
 
 
+def _is_cover_image_url(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    normalized = value.lower().split("?", 1)[0]
+    return normalized.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"))
+
+
+def _serialize_document(doc: Document, publisher: Optional[User] = None) -> dict:
+    payload = make_jsonable(doc)
+    payload.pop("author", None)
+    if (
+        _is_cover_image_url(payload.get("fileUrl"))
+        and (payload.get("format") or "PDF").upper() in {"PDF", "DOC", "DOCX", "EPUB"}
+    ):
+        payload["previewUrl"] = payload.get("previewUrl") or payload["fileUrl"]
+        payload["fileUrl"] = None
+
+    author_details = payload.get("authorDetails")
+    author_details = dict(author_details) if isinstance(author_details, dict) else {}
+
+    if publisher:
+        publisher_name = " ".join(
+            part for part in (publisher.firstName, publisher.lastName) if part
+        ).strip()
+        if publisher_name and not author_details.get("name"):
+            author_details["name"] = publisher_name
+        author_details.update({
+            "firstName": publisher.firstName,
+            "lastName": publisher.lastName,
+            "avatarUrl": publisher.avatarUrl,
+            "roleType": publisher.roleType,
+            "jobTitle": publisher.jobTitle,
+            "institutionType": publisher.institutionType,
+        })
+
+    payload["authorDetails"] = make_jsonable(author_details) if author_details else None
+    return payload
+
+
 @router.post("/pro/publish")
 async def publish_document(
     title: str = Form(...),
@@ -46,6 +85,9 @@ async def publish_document(
     if file:
         preview_url = await storage.upload_document_cover(file, folder="library")
 
+    author_name = author or " ".join(
+        part for part in (current_user.firstName, current_user.lastName) if part
+    ).strip()
     doc = Document(
         title=title,
         category=domain or "Général",
@@ -53,15 +95,15 @@ async def publish_document(
         description=description,
         pagesCount=pagesCount,
         format=format,
-        authorDetails={"name": author} if author else None,
+        authorDetails={"name": author_name} if author_name else None,
         publicationYear=publicationYear,
         publisher=publisher,
         associatedCourse=associatedCourse,
         edition=edition,
         referenceKey=referenceKey,
         tags=tags.split(',') if tags else None,
-        fileUrl=externalUrl or preview_url or "",
-        previewUrl=preview_url or externalUrl or "",
+        fileUrl=externalUrl or "",
+        previewUrl=preview_url or "",
         authorId=current_user.id,
         status="APPROVED" if is_inst else "PENDING",
     )
@@ -109,7 +151,13 @@ def list_documents(
     for doc in items:
         scored.append((score_document_match(current_user, doc), doc))
     scored.sort(key=lambda item: item[0], reverse=True)
-    result = make_jsonable([doc for _, doc in scored])
+    author_ids = {doc.authorId for _, doc in scored if doc.authorId}
+    authors = db.query(User).filter(User.id.in_(author_ids)).all() if author_ids else []
+    authors_by_id = {author.id: author for author in authors}
+    result = [
+        _serialize_document(doc, authors_by_id.get(doc.authorId))
+        for _, doc in scored
+    ]
     cache.set(cache_key, result, ttl=120)
     metrics.increment("documents_cache_misses")
     metrics.observe("documents_latency_ms", (perf_counter() - started) * 1000)
@@ -125,16 +173,4 @@ def get_document(id: str, db: Session = Depends(get_db)):
 
     author = db.query(User).filter(User.id == doc.authorId).first()
 
-    doc_dict = {
-        **doc.__dict__,
-        "authorDetails": {
-            "firstName": author.firstName,
-            "lastName": author.lastName,
-            "avatarUrl": author.avatarUrl,
-            "roleType": author.roleType,
-            "jobTitle": author.jobTitle,
-            "institutionType": author.institutionType,
-        } if author else None,
-    }
-    doc_dict.pop("_sa_instance_state", None)
-    return make_jsonable(doc_dict)
+    return _serialize_document(doc, author)

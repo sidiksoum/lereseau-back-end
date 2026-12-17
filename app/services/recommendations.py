@@ -35,7 +35,6 @@ def profile_terms(user: Any) -> set[str]:
     terms: set[str] = set()
     if not user:
         return terms
-
     for field in [
         getattr(user, "studyDomain", None),
         getattr(user, "workDomain", None),
@@ -49,6 +48,99 @@ def profile_terms(user: Any) -> set[str]:
     for skill in getattr(user, "skills", []) or []:
         terms.update(_tokens(skill))
     return terms
+
+
+def profile_completion(user: Any) -> dict[str, Any]:
+    if not user:
+        return {"percentage": 0, "complete": False, "sections": {}}
+
+    role_type = getattr(getattr(user, "roleType", None), "value", getattr(user, "roleType", None))
+    if role_type == "student":
+        education_or_career = bool(
+            getattr(user, "educationLevel", None)
+            and getattr(user, "studyDomain", None)
+        )
+    elif role_type == "professional":
+        education_or_career = bool(
+            getattr(user, "jobTitle", None)
+            and getattr(user, "workDomain", None)
+        )
+    else:
+        education_or_career = bool(
+            getattr(user, "institutionType", None)
+            and getattr(user, "institutionDetails", None)
+        )
+
+    sections: dict[str, bool] = {
+        "photos": bool(getattr(user, "avatarUrl", None)),
+        "general": all([
+            getattr(user, "firstName", None),
+            getattr(user, "lastName", None),
+            getattr(user, "location", None),
+            getattr(user, "about", None),
+        ]),
+        "education_or_career": education_or_career,
+        "skills": bool(getattr(user, "skills", None)),
+        "experiences": bool(getattr(user, "experiences", None)),
+        "education": bool(getattr(user, "educations", None)),
+    }
+    weights = {
+        "photos": 15,
+        "general": 20,
+        "education_or_career": 20,
+        "skills": 15,
+        "experiences": 15,
+        "education": 15,
+    }
+    percentage = sum(weights[name] for name, complete in sections.items() if complete)
+    return {
+        "percentage": percentage,
+        "complete": percentage == 100,
+        "sections": sections,
+    }
+
+
+def score_profile_match_percent(current_user: Any, candidate: Any) -> int:
+    if not current_user or not candidate:
+        return 0
+
+    student_terms = profile_terms(current_user)
+    skills = set(_tokens(getattr(current_user, "skills", []) or []))
+    candidate_skills = set(_tokens(getattr(candidate, "skills", []) or []))
+
+    skill_score = 0
+    if skills or candidate_skills:
+        union = skills | candidate_skills
+        overlap = skills & candidate_skills
+        skill_score = round((len(overlap) / len(union)) * 100) if union else 0
+
+    study = _normalize(getattr(current_user, "studyDomain", None))
+    work = _normalize(getattr(current_user, "workDomain", None))
+    candidate_study = _normalize(getattr(candidate, "studyDomain", None))
+    candidate_work = _normalize(getattr(candidate, "workDomain", None))
+    domain_score = 100 if (
+        study
+        and any(domain and study == domain for domain in (candidate_study, candidate_work))
+    ) or (
+        work
+        and any(domain and work == domain for domain in (candidate_study, candidate_work))
+    ) else 0
+
+    candidate_experience_terms = set()
+    for experience in getattr(candidate, "experiences", []) or []:
+        for field in [
+            getattr(experience, "title", None),
+            getattr(experience, "company", None),
+            getattr(experience, "description", None),
+        ]:
+            candidate_experience_terms.update(_tokens(field))
+    experience_overlap = student_terms & candidate_experience_terms
+    experience_score = min(100, len(experience_overlap) * 25)
+    if getattr(candidate, "jobTitle", None) and student_terms & _tokens(getattr(candidate, "jobTitle", None)):
+        experience_score = max(experience_score, 100)
+
+    percentage = round(skill_score * 0.50 + domain_score * 0.30 + experience_score * 0.20)
+    return min(100, percentage)
 
 
 def score_profile_match(current_user: Any, candidate: Any) -> int:
@@ -173,3 +265,62 @@ def score_feed_post_match(current_user: Any, post: Any) -> int:
         score += 4
 
     return score
+
+
+def score_opportunity_match_percent(current_user: Any, opportunity: Any) -> int:
+    if not current_user or not opportunity:
+        return 0
+
+    user_terms = profile_terms(current_user)
+    opportunity_terms = set()
+    for field in [
+        getattr(opportunity, "title", None),
+        getattr(opportunity, "description", None),
+        getattr(opportunity, "organization", None),
+        getattr(opportunity, "domain", None),
+        getattr(opportunity, "category", None),
+        getattr(opportunity, "targetAudience", None),
+        getattr(opportunity, "requirements", None),
+        getattr(opportunity, "eligibilityRequirements", None),
+    ]:
+        opportunity_terms.update(_tokens(field))
+    for tag in getattr(opportunity, "tags", []) or []:
+        opportunity_terms.update(_tokens(tag))
+
+    if not opportunity_terms:
+        return 0
+
+    overlap = user_terms & opportunity_terms
+    term_score = round((len(overlap) / len(opportunity_terms)) * 100)
+
+    study = _normalize(getattr(current_user, "studyDomain", None))
+    work = _normalize(getattr(current_user, "workDomain", None))
+    domain = _normalize(getattr(opportunity, "domain", None))
+    category = _normalize(getattr(opportunity, "category", None))
+    domain_score = 100 if domain and ((study and study in domain) or (work and work in domain)) else (
+        100 if category and ((study and study in category) or (work and work in category)) else 0
+    )
+
+    percentage = round(term_score * 0.60 + domain_score * 0.40)
+    return min(100, percentage)
+
+
+def score_feed_post_match_percent(current_user: Any, post: Any) -> int:
+    if not current_user or not post:
+        return 0
+
+    user_terms = profile_terms(current_user)
+    post_terms = set()
+    for field in [getattr(post, "title", None), getattr(post, "content", None)]:
+        post_terms.update(_tokens(field))
+    for tag in getattr(post, "attachments", []) or []:
+        post_terms.update(_tokens(tag))
+
+    author = getattr(post, "author", None)
+    author_terms = profile_terms(author)
+    relevant_terms = user_terms | author_terms
+    if not post_terms or not relevant_terms:
+        return 0
+
+    overlap = relevant_terms & post_terms
+    return min(100, round((len(overlap) / len(post_terms)) * 100))

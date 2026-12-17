@@ -8,7 +8,7 @@ from app.models.feed import FeedPost, FeedLike, FeedComment, FeedPostStatusEnum
 from app.models.user import User
 from app.models.notification import NotificationTypeEnum
 from app.services.notifications import NotificationService
-from app.services.recommendations import score_feed_post_match
+from app.services.recommendations import score_feed_post_match, score_feed_post_match_percent
 from app.services.cache import cache, make_jsonable
 from app.services.metrics import metrics
 from app.services.logging import logger
@@ -159,7 +159,7 @@ def get_feed(
         d = post.__dict__.copy()
         d["authorDetails"] = {"firstName": post.author.firstName, "lastName": post.author.lastName, "avatarUrl": post.author.avatarUrl}
         d["liked"] = post.id in liked_post_ids
-        d["recommendationScore"] = score_feed_post_match(current_user, post)
+        d["recommendationScore"] = score_feed_post_match_percent(current_user, post)
         if post.originalPost:
             orig = post.originalPost.__dict__.copy()
             orig["authorDetails"] = {"firstName": post.originalPost.author.firstName, "lastName": post.originalPost.author.lastName, "avatarUrl": post.originalPost.author.avatarUrl}

@@ -1,5 +1,5 @@
 """
-Endpoints de publication pour les utilisateurs Premium (Professionnels certifiés & Institutions).
+Endpoints de publication pour les Professionnels et Institutions certifiés.
 Fonctionnalités :
   - Publier une annonce Feed (POST /publishing/feed)
   - Publier un document (POST /publishing/documents)
@@ -14,35 +14,35 @@ from sqlalchemy import desc
 from typing import Optional, List
 
 from app.api.dependencies.auth import get_db, get_current_active_user
-from app.models.user import User, RoleTypeEnum
+from app.models.user import User, RoleTypeEnum, StatusEnum
 from app.models.feed import FeedPost, FeedPostStatusEnum, FeedLike
 from app.models.document import Document
 from app.models.network import Connection, ConnectionStatusEnum, ConnectionTypeEnum
 from app.models.notification import NotificationTypeEnum
 from app.services.storage import storage
 from app.services.notifications import NotificationService
+from app.services.recommendations import score_feed_post_match_percent
 
 router = APIRouter()
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-def _require_premium_publisher(current_user: User) -> User:
+def _require_certified_publisher(current_user: User) -> User:
     """
     Vérifie que l'utilisateur est autorisé à publier des annonces :
-    - Professionnel Premium
-    - Institution Premium
+    - Professionnel certifié
+    - Institution certifiée
     Lève une 403 sinon.
     """
-    is_premium = current_user.isPremium is True
     is_eligible_type = current_user.roleType in [RoleTypeEnum.professional, RoleTypeEnum.institution]
+    is_certified = current_user.status == StatusEnum.VERIFIED
 
-    if not (is_eligible_type and is_premium):
+    if not (is_eligible_type and is_certified):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "La publication d'annonces est réservée aux Professionnels "
-                "et Institutions Premium."
+                "La publication est réservée aux Professionnels et Institutions certifiés."
             ),
         )
     return current_user
@@ -78,9 +78,9 @@ async def publish_feed_as_user(
 ):
     """
     Publie une annonce de type feed.
-    Réservé aux Professionnels certifiés + Premium et Institutions certifiées + Premium.
+    Réservé aux Professionnels et Institutions certifiés.
     """
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
 
     attachments = []
     if files:
@@ -100,7 +100,7 @@ async def publish_feed_as_user(
         type=type,
         attachments=attachments if attachments else None,
         authorId=current_user.id,
-        status=FeedPostStatusEnum.APPROVED,  # Approuvé directement pour les premium
+        status=FeedPostStatusEnum.APPROVED,
     )
     db.add(post)
     db.commit()
@@ -125,6 +125,21 @@ async def publish_feed_as_user(
                 data={"postId": post.id, "authorId": current_user.id},
             )
 
+    students = db.query(User).filter(
+        User.roleType == RoleTypeEnum.student,
+        User.isPremium == True,
+    ).all()
+    for student in students:
+        score = score_feed_post_match_percent(student, post)
+        if score >= 85:
+            await NotificationService.push_notification(
+                db=db,
+                user_id=student.id,
+                type=NotificationTypeEnum.SYSTEM,
+                message=f"Publication recommandée : {post.title or 'Une annonce'} — correspondance {score}%.",
+                data={"postId": post.id, "authorId": current_user.id, "matchScore": score},
+            )
+
     return post
 
 
@@ -134,7 +149,7 @@ def get_my_feed_posts(
     current_user: User = Depends(get_current_active_user),
 ):
     """Récupère toutes les annonces feed de l'utilisateur connecté."""
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
     posts = (
         db.query(FeedPost)
         .filter(FeedPost.authorId == current_user.id)
@@ -166,7 +181,7 @@ def delete_my_feed_post(
     current_user: User = Depends(get_current_active_user),
 ):
     """Supprime une de ses propres annonces feed."""
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
     post = db.query(FeedPost).filter(
         FeedPost.id == post_id,
         FeedPost.authorId == current_user.id
@@ -200,6 +215,7 @@ async def publish_document_as_user(
     # Accepte plusieurs noms de champ pour l'URL (compatibilité frontend)
     documentUrlString: Optional[str] = Form(None),
     fileUrl: Optional[str] = Form(None),
+    externalUrl: Optional[str] = Form(None),
     imageUrl: Optional[str] = Form(None),
     previewUrl: Optional[str] = Form(None),
     db: Session = Depends(get_db),
@@ -207,23 +223,23 @@ async def publish_document_as_user(
 ):
     """
     Publie un document dans la bibliothèque.
-    Réservé aux Professionnels Premium et Institutions Premium.
+    Réservé aux Professionnels et Institutions certifiés.
     Accepte: un fichier uploadé OU une URL de fichier OU une URL d'image de couverture.
     """
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
 
-    # Résoudre l'URL de document : priorité au fichier uploadé, sinon l'URL fournie sous n'importe quel nom
-    resolved_file_url = documentUrlString or fileUrl or imageUrl or previewUrl
-    
-    final_file_url = resolved_file_url  # peut être None si image fournie séparément
-    final_preview_url = previewUrl or imageUrl  # URL de couverture/prévisualisation
+    final_file_url = externalUrl or documentUrlString or fileUrl
+    final_preview_url = previewUrl or imageUrl
     
     if file:
-        uploaded_url = await storage.upload_file(file, folder="library")
+        uploaded_url = await storage.upload_document_cover(file, folder="library")
         if uploaded_url:
-            final_file_url = uploaded_url
+            final_preview_url = uploaded_url
 
-    author_metadata = {"name": author} if author else None
+    author_name = author or " ".join(
+        part for part in (current_user.firstName, current_user.lastName) if part
+    ).strip()
+    author_metadata = {"name": author_name} if author_name else None
 
     doc = Document(
         title=title,
@@ -256,7 +272,7 @@ def get_my_documents(
     current_user: User = Depends(get_current_active_user),
 ):
     """Récupère tous les documents publiés par l'utilisateur connecté."""
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
     docs = (
         db.query(Document)
         .filter(Document.authorId == current_user.id)
@@ -285,13 +301,14 @@ async def update_my_document(
     file: Optional[UploadFile] = File(None),
     documentUrlString: Optional[str] = Form(None),
     fileUrl: Optional[str] = Form(None),
+    externalUrl: Optional[str] = Form(None),
     imageUrl: Optional[str] = Form(None),
     previewUrl: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
     """Met à jour un document dont l'utilisateur est l'auteur."""
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
         Document.authorId == current_user.id
@@ -313,8 +330,7 @@ async def update_my_document(
     if referenceKey is not None: doc.referenceKey = referenceKey
     if tags is not None: doc.tags = tags.split(',')
 
-    # Résoudre l'URL : fichier uploadé en priorité, sinon n'importe lequel des alias
-    resolved_url = documentUrlString or fileUrl or imageUrl or previewUrl
+    resolved_url = externalUrl or documentUrlString or fileUrl
     if file:
         url = await storage.upload_file(file, folder="library")
         if url: doc.fileUrl = url
@@ -336,7 +352,7 @@ def delete_my_document(
     current_user: User = Depends(get_current_active_user),
 ):
     """Supprime un de ses propres documents."""
-    _require_premium_publisher(current_user)
+    _require_certified_publisher(current_user)
     doc = db.query(Document).filter(
         Document.id == doc_id,
         Document.authorId == current_user.id

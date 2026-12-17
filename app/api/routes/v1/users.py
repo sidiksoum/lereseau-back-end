@@ -8,7 +8,15 @@ from app.models.user import User, Experience, Education, StatusEnum, RoleEnum, R
 from app.models.network import Connection, ConnectionStatusEnum, ConnectionTypeEnum
 from app.schemas.user import UserResponse, ExperienceCreate, ExperienceUpdate, ExperienceResource, EducationCreate, EducationUpdate, EducationResource
 from app.services.storage import storage
-from app.services.recommendations import score_profile_match
+from app.services.recommendations import (
+    score_profile_match,
+    profile_completion,
+    score_profile_match_percent,
+    score_opportunity_match_percent,
+)
+from app.models.opportunity import Opportunity
+from app.models.notification import Notification, NotificationTypeEnum
+from app.services.notifications import NotificationService
 
 router = APIRouter()
 
@@ -142,20 +150,37 @@ def get_premium_certified_mentors(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    if not current_user.isPremium and current_user.role.value not in ("ADMIN", "SUPER_ADMIN"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="L'accès à cette liste est strictement réservé aux membres Premium.")
+    is_admin = current_user.role in (RoleEnum.ADMIN, RoleEnum.SUPER_ADMIN)
+    is_premium_student = current_user.roleType == RoleTypeEnum.student and current_user.isPremium is True
+    is_certified_mentor = (
+        current_user.roleType == RoleTypeEnum.professional
+        and current_user.nineaUploaded is True
+    )
+    if not (is_admin or is_premium_student or is_certified_mentor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="L'accès est réservé aux étudiants Premium et aux mentors certifiés.",
+        )
 
     users = (
         db.query(User)
         .filter(
             User.roleType == RoleTypeEnum.professional,
             User.nineaUploaded == True,
+            User.id != current_user.id,
             User.role != RoleEnum.ADMIN,
             User.role != RoleEnum.SUPER_ADMIN,
         )
         .all()
     )
-    return [_serialize_user_for_response(db, current_user, user) for user in users]
+    mentors = []
+    for mentor in users:
+        match_score = score_profile_match_percent(current_user, mentor)
+        payload = _serialize_user_for_response(db, current_user, mentor)
+        payload.matchScore = match_score
+        mentors.append(payload)
+    mentors.sort(key=lambda user: user.matchScore or 0, reverse=True)
+    return mentors
 
 
 @router.get("/me", response_model=UserResponse)
@@ -164,6 +189,11 @@ def read_current_user(
     current_user: User = Depends(get_current_active_user),
 ):
     return _serialize_user_for_response(db, current_user, current_user)
+
+
+@router.get("/me/profile-completion")
+def read_profile_completion(current_user: User = Depends(get_current_active_user)):
+    return profile_completion(current_user)
 
 
 @router.patch("/me", response_model=UserResponse)
@@ -238,6 +268,83 @@ async def update_current_user(
     db.add(current_user)
     db.commit()
     db.refresh(current_user)
+
+    if current_user.isPremium and current_user.roleType == RoleTypeEnum.student:
+        mentors = (
+            db.query(User)
+            .filter(
+                User.roleType == RoleTypeEnum.professional,
+                User.nineaUploaded == True,
+                User.id != current_user.id,
+            )
+            .all()
+        )
+        for mentor in mentors:
+            score = score_profile_match_percent(current_user, mentor)
+            if score >= 85:
+                message = f"{mentor.firstName or ''} {mentor.lastName or ''}".strip()
+                message = f"Mentor recommandé : {message or 'Professionnel certifié'} — correspondance {score}%."
+                existing = db.query(Notification).filter(
+                    Notification.userId == current_user.id,
+                    Notification.message == message,
+                ).first()
+                if not existing:
+                    await NotificationService.push_notification(
+                        db=db,
+                        user_id=current_user.id,
+                        type=NotificationTypeEnum.OPPORTUNITY_MATCH,
+                        message=message,
+                        data={"mentorId": mentor.id, "matchScore": score},
+                    )
+                break
+
+        opportunities = db.query(Opportunity).filter(Opportunity.isActive == True).all()
+        for opportunity in opportunities:
+            score = score_opportunity_match_percent(current_user, opportunity)
+            if score >= 85:
+                message = f"Bourse/opportunité recommandée : {opportunity.title} — correspondance {score}%."
+                existing = db.query(Notification).filter(
+                    Notification.userId == current_user.id,
+                    Notification.message == message,
+                ).first()
+                if not existing:
+                    await NotificationService.push_notification(
+                        db=db,
+                        user_id=current_user.id,
+                        type=NotificationTypeEnum.OPPORTUNITY_MATCH,
+                        message=message,
+                        data={"opportunityId": opportunity.id, "matchScore": score},
+                    )
+                break
+
+    if (
+        current_user.roleType in (RoleTypeEnum.professional, RoleTypeEnum.institution)
+        and current_user.isPremium
+    ):
+        students = db.query(User).filter(User.roleType == RoleTypeEnum.student).all()
+        matches = [
+            (score_profile_match_percent(student, current_user), student)
+            for student in students
+        ]
+        matches = [(score, student) for score, student in matches if score >= 85]
+        matches.sort(key=lambda item: item[0], reverse=True)
+        if matches:
+            score = matches[0][0]
+            count = len(matches)
+            message = f"{count} étudiant(s) sont potentiellement intéressés par votre profil — meilleur match {score}%."
+            existing = db.query(Notification).filter(
+                Notification.userId == current_user.id,
+                Notification.message == message,
+            ).first()
+            if not existing:
+                await NotificationService.push_notification(
+                    db=db,
+                    user_id=current_user.id,
+                    type=NotificationTypeEnum.SYSTEM,
+                    message=message,
+                    data={"matchCount": count, "matchScore": score},
+                )
+
     return current_user
 
 

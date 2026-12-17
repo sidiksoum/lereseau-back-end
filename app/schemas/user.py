@@ -129,6 +129,7 @@ class UserInDBBase(UserBase):
 class UserResponse(UserInDBBase):
     experiences: List[ExperienceResource] = []
     educations: List[EducationResource] = []
+    matchScore: Optional[int] = None
     isFollowing: bool = False
     isFollowed: bool = False
     followedByMe: bool = False
